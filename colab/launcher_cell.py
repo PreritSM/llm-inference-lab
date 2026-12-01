@@ -13,7 +13,7 @@ SCRIPT = "scripts/RUN_SCRIPT.py"          # path relative to PROJECT
 SCRIPT_ARGS: list[str] = []               # e.g. ["--k", "3", "4"]
 COMMIT = "FULL_40_CHAR_COMMIT_SHA"        # a pushed commit, never a branch name
 EXPECTED_GPU = "L4"                       # substring of nvidia-smi name: T4 | L4 | A100-SXM4-40GB | A100-SXM4-80GB | RTX PRO 6000
-REPO_URL = "https://github.com/PreritSM/inference-portfolio.git"  # public repo; TODO(verify) repo name
+REPO_URL = "https://github.com/PreritSM/llm-inference-lab.git"  # public repo
 MAX_MINUTES = 55                          # hard cap for the script; whole cell must stay < 60
 UNASSIGN_ON_EXIT = True                   # keep True for real runs
 # --------------------------------------------

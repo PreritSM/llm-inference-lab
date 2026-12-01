@@ -1,1 +1,11 @@
-# Pin with == at `start` (one venv per project). Example: torch==X.Y.Z
+# p04: pinned 2026-11-30 (latest on PyPI that day). Install: pip install -e <repo> -r requirements.txt
+# torch is the PyPI default CUDA build; if it can't run on the T4 (sm_75), re-pin to Colab's preinstalled torch.
+torch==2.15.0
+transformers==5.24.1
+tokenizers==0.23.3
+huggingface-hub==2.5.0
+safetensors==0.8.0
+numpy==2.5.5
+pydantic==2.14.4
+jsonschema==4.26.0
+pytest==9.2.0
