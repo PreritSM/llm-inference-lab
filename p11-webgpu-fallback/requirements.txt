@@ -1,0 +1,1 @@
+# Pin with == at `start` (one venv per project). Example: torch==X.Y.Z

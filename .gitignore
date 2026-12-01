@@ -1,0 +1,60 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+**/.venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Hugging Face cache and model weights
+hf/
+.hf_cache/
+.cache/huggingface/
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+*.onnx
+*.engine
+**/checkpoints/
+
+# Raw / large results (commit summarized JSONL + plots instead)
+**/results/raw/
+**/results/**/*.parquet
+*.ncu-rep
+*.nsys-rep
+*.qdrep
+*.sqlite
+
+# API response caches (p10)
+**/.cache/
+
+# Node (p11 web client)
+node_modules/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+.ipynb_checkpoints/
+
+# Markdown: only README.md files are published (plans, sprint notes, write-up drafts stay local)
+*.md
+!README.md
+
+# Claude Code local state
+.claude/
+.claude.json
+
+# Personal tracker export (local snapshot of the live Sheet)
+Inference Portfolio Tracker*.csv
+
+# Reference papers (link to arXiv instead)
+*.pdf
