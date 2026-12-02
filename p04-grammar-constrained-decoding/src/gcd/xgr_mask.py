@@ -12,6 +12,13 @@ There is no bool-mask conversion and no new logits tensor. If XGrammar reports t
 steps 2 and 3 are skipped, as XGrammar intends. Stop tokens (all Llama 3 EOS ids) are allowed only when
 the JSON can end. Whether this runs after the forward pass finishes or while it runs is the loop's
 `overlap` setting (DECISIONS 44); the work done here is the same either way.
+
+Mask timing is always on (M3) and recorded as `mask_timing: true`, so the measured tokens/s includes its
+small cost. Per step:
+- CPU time of step 1 (`perf_counter_ns`, the dead-end check included);
+- GPU time of steps 2 and 3, bracketed by CUDA events: no extra sync, so both overlap modes stay honest.
+  On a CPU device (tests) steps 2 and 3 are synchronous and timed with `perf_counter_ns`.
+Steps where every token is allowed have no GPU part; they are counted, not logged as 0 ms.
 """
 
 from __future__ import annotations
@@ -25,6 +32,7 @@ from importlib.metadata import version
 import torch
 import xgrammar as xgr
 
+from common.bench import summarize
 from gcd.decode import NoValidToken
 
 # Compact JSON (DECISIONS 40): no free whitespace, and explicit separators, because XGrammar's default
@@ -42,6 +50,7 @@ def grammar_config(*, overlap: bool) -> dict:
         "xgrammar_version": version("xgrammar"),  # the package has no top-level __version__
         **{k: list(v) if isinstance(v, tuple) else v for k, v in GRAMMAR_SETTINGS.items()},
         "overlap": overlap,  # DECISIONS 44: grammar work overlapping the forward pass, or not
+        "mask_timing": True,  # per-step CPU timer + CUDA events, always on (M3); included in tokens/s
     }
 
 
@@ -79,21 +88,63 @@ class XGrammarMasker:
     def __init__(self, compiled: xgr.CompiledGrammar, *, vocab_size: int, device: torch.device | str):
         self.matcher = xgr.GrammarMatcher(compiled)
         self.bitmask = xgr.allocate_token_bitmask(1, vocab_size)  # CPU int32 [1, ceil(V/32)]
-        if torch.device(device).type == "cuda":
+        self.is_cuda = torch.device(device).type == "cuda"
+        if self.is_cuda:
             # Pinned, so the copy is a true async DMA queued behind the forward (needed for overlap=True).
             # Safe to refill next step: the loop's `.item()` waits for the copy before the next fill.
             self.bitmask = self.bitmask.pin_memory()
         self.device_bitmask = self.bitmask.to(device)  # allocated once, refilled with copy_
+        self.cpu_ms: list[float] = []  # step 1, every call
+        self.steps_all_allowed = 0  # calls that skipped steps 2-3
+        self._gpu_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []  # steps 2-3 on CUDA
+        self._gpu_ms: list[float] = []  # steps 2-3, resolved (or timed directly on a CPU device)
 
     def __call__(self, logits: torch.Tensor, generated: Sequence[int]) -> None:
         # 1. grammar work (CPU)
-        if generated and not self.matcher.accept_token(generated[-1]):
-            raise RejectedToken(f"matcher rejected token {generated[-1]} at step {len(generated)}")
-        if not self.matcher.fill_next_token_bitmask(self.bitmask):
+        t0 = time.perf_counter_ns()
+        try:
+            if generated and not self.matcher.accept_token(generated[-1]):
+                raise RejectedToken(f"matcher rejected token {generated[-1]} at step {len(generated)}")
+            needs_mask = self.matcher.fill_next_token_bitmask(self.bitmask)
+            if needs_mask and not self.bitmask.any():
+                raise NoValidToken  # dead end: no token keeps the output valid
+        finally:
+            self.cpu_ms.append((time.perf_counter_ns() - t0) / 1e6)
+        if not needs_mask:
+            self.steps_all_allowed += 1
             return  # every token allowed: nothing to apply
-        if not self.bitmask.any():
-            raise NoValidToken  # dead end: no token keeps the output valid
+        if self.is_cuda:
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+            self._apply(logits)
+            end.record()
+            self._gpu_events.append((start, end))
+        else:
+            t1 = time.perf_counter_ns()
+            self._apply(logits)
+            self._gpu_ms.append((time.perf_counter_ns() - t1) / 1e6)
+
+    def _apply(self, logits: torch.Tensor) -> None:
         # 2. copy 16 KB to the logits' device
         self.device_bitmask.copy_(self.bitmask, non_blocking=True)
         # 3. one masking kernel
         xgr.apply_token_bitmask_inplace(logits, self.device_bitmask)
+
+    def gpu_ms(self) -> list[float]:
+        """Per-call time of steps 2-3. Call after the decode: it waits for the last CUDA event."""
+        if self._gpu_events:
+            self._gpu_events[-1][1].synchronize()
+            self._gpu_ms.extend(start.elapsed_time(end) for start, end in self._gpu_events)
+            self._gpu_events.clear()
+        return self._gpu_ms
+
+    def timing(self) -> dict:
+        """This request's mask timing: median/p90/total per part, plus the raw per-call samples."""
+        out: dict = {"mask_steps": len(self.cpu_ms), "mask_steps_all_allowed": self.steps_all_allowed}
+        for part, xs in (("cpu", self.cpu_ms), ("gpu", self.gpu_ms())):
+            stats = summarize(xs) if xs else None
+            out[f"mask_{part}_ms_median"] = stats.median_ms if stats else None
+            out[f"mask_{part}_ms_p90"] = stats.p90_ms if stats else None
+            out[f"mask_{part}_ms_total"] = sum(xs)
+            out[f"mask_{part}_ms"] = list(xs)
+        return out

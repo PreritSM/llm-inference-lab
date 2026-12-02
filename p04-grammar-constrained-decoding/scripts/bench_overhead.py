@@ -12,7 +12,8 @@ Arms (DECISIONS 42–44), all on the same hand-written greedy loop:
 
 Writes one JSONL record per prompt to $RESULTS_DIR/decode_<arm>.jsonl (default: results/), fsynced as
 soon as it is measured; prompts already in the file are skipped, so a dropped session resumes. The
-xgrammar arm also writes one cold compile time per schema to compile_xgrammar.jsonl.
+xgrammar arm also writes one cold compile time per schema to compile_xgrammar.jsonl, and per-step mask
+time (CPU accept + fill, GPU copy + kernel) into each record: median/p90/total in metrics, raw in extra.
 Numbers from a T4 dev session are for debugging only; reported numbers come from the L4 launcher run.
 """
 
@@ -71,8 +72,37 @@ def summarize_file(path: Path, run_config: dict) -> None:
     print(f"schema-valid (strict):  {strict['valid']}/{n} = {strict['valid'] / n:.1%}   {dict(strict)}")
     print(f"schema-valid (lenient): {lenient['valid']}/{n} = {lenient['valid'] / n:.1%}")
     print(f"truncated at max_new_tokens: {strict['truncated']}")
+    finished = n - strict["truncated"]  # DECISIONS 46: headline validity is over outputs that ended
+    if finished:
+        print(f"schema-valid among finished (headline): {strict['valid']}/{finished} = "
+              f"{strict['valid'] / finished:.1%}")
+    truncated_ids = sorted(r["config"]["prompt_id"] for r in recs if r["metrics"]["outcome"] == "truncated")
+    if truncated_ids:
+        print(f"truncated prompts: {', '.join(truncated_ids)}")
     print("decode tokens/s (headline, prefill excluded): median {:.1f}, p90 {:.1f}".format(*med_p90(dec)))
     print("end-to-end tokens/s (prefill included):       median {:.1f}, p90 {:.1f}".format(*med_p90(e2e)))
+    if run_config["arm"] != "xgrammar":
+        return
+
+    # DECISIONS 46: a constrained output that ended (not truncated) and is invalid is a real failure.
+    failed = [r for r in recs if r["metrics"]["outcome"] not in ("valid", "truncated")]
+    for r in failed:
+        m = r["metrics"]
+        print(f"FAILURE {r['config']['prompt_id']}: {m['outcome']} ({m['finish_reason']}) {m['error']}")
+    print(f"finished but invalid (must be 0 for the 100% claim): {len(failed)}")
+
+    # Per-token mask time, pooled over every step of every prompt (DECISIONS 45, M3).
+    cpu = [x for r in recs for x in r["extra"]["mask_cpu_ms"]]
+    gpu = [x for r in recs for x in r["extra"]["mask_gpu_ms"]]
+    steps = sum(m["mask_steps"] for m in metrics)
+    skipped = sum(m["mask_steps_all_allowed"] for m in metrics)
+    mask_total = sum(m["mask_cpu_ms_total"] + m["mask_gpu_ms_total"] for m in metrics)
+    print("mask CPU ms/step (accept + fill):        median {:.4f}, p90 {:.4f}".format(*med_p90(cpu)))
+    if gpu:
+        print("mask GPU ms/step (copy + apply kernel):  median {:.4f}, p90 {:.4f}".format(*med_p90(gpu)))
+    print(f"mask steps: {steps} ({skipped} all-allowed, no GPU part)")
+    print(f"mask CPU+GPU time / decode time: {mask_total / sum(m['decode_ms'] for m in metrics):.1%}"
+          + ("  (CPU part partly hidden by overlap)" if run_config["overlap"] else ""))
 
 
 def main() -> int:
@@ -176,11 +206,13 @@ def main() -> int:
             return XGrammarMasker(compiled[name].grammar, vocab_size=vocab_size, device="cuda")
 
     def decode(row: dict, max_new_tokens: int):
+        """Returns the decode result and this request's mask timing ({} for the unconstrained arm)."""
         logits_fn = logits_fn_for(row["schema_name"]) if logits_fn_for else None
-        return greedy_decode(model, encode(row), max_new_tokens=max_new_tokens, eos_token_ids=eos,
-                             logits_fn=logits_fn, overlap=args.overlap)
+        res = greedy_decode(model, encode(row), max_new_tokens=max_new_tokens, eos_token_ids=eos,
+                            logits_fn=logits_fn, overlap=args.overlap)
+        return res, (logits_fn.timing() if logits_fn else {})
 
-    for row in rows[: args.warmup]:  # also JIT-compiles the bitmask kernel before anything is timed
+    for row in rows[: args.warmup]:  # also JIT-compiles the bitmask kernel and warms the CUDA events
         decode(row, 32)
 
     out_path = results_dir(PROJECT) / f"{file_stem}.jsonl"
@@ -190,7 +222,9 @@ def main() -> int:
             config = {**run_config, "prompt_id": row["id"], "schema_name": row["schema_name"]}
             if w.exists(config):
                 continue
-            res = decode(row, args.max_new_tokens)
+            res, timing = decode(row, args.max_new_tokens)
+            # Per-request summary goes in metrics; the raw per-step samples go in extra.
+            raw = {k: timing.pop(k) for k in ("mask_cpu_ms", "mask_gpu_ms") if k in timing}
             gen = [t for t in res.token_ids if t not in eos]
             text = tok.decode(gen, skip_special_tokens=False)
             truncated = res.finish_reason == "length"
@@ -210,11 +244,15 @@ def main() -> int:
                     "total_ms": res.total_ms,
                     "tokens_per_s": res.tokens_per_s,
                     "decode_tokens_per_s": res.decode_tokens_per_s,
+                    **timing,
                 },
                 output_text=text,
+                **raw,
             )
+            mask = (f"  mask cpu {timing['mask_cpu_ms_median']:.3f} ms/step"
+                    if timing.get("mask_cpu_ms_median") is not None else "")
             print(f"[{i + 1}/{len(rows)}] {row['id']:<18} {strict.outcome.value:<14} "
-                  f"{res.new_tokens:>4} tok  {res.decode_tokens_per_s:6.1f} decode tok/s", flush=True)
+                  f"{res.new_tokens:>4} tok  {res.decode_tokens_per_s:6.1f} decode tok/s{mask}", flush=True)
 
     summarize_file(out_path, run_config)
     return 0

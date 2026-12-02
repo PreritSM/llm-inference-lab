@@ -163,10 +163,67 @@ def test_all_true_bitmask_leaves_logits_untouched(compiled):
     assert torch.isfinite(logits).all()
 
 
+def test_timing_records_every_call(compiled):
+    ids = tokenize(compact(VALID["person"]))
+    m = masker(compiled, "person")
+    for step in range(len(ids) + 1):
+        m(torch.zeros(1, V), ids[:step])
+    t = m.timing()
+    assert t["mask_steps"] == len(ids) + 1 == len(t["mask_cpu_ms"])
+    assert len(t["mask_gpu_ms"]) == t["mask_steps"] - t["mask_steps_all_allowed"]
+    assert all(x >= 0 for x in t["mask_cpu_ms"] + t["mask_gpu_ms"])
+    assert t["mask_cpu_ms_total"] == pytest.approx(sum(t["mask_cpu_ms"]))
+    assert t["mask_cpu_ms_median"] <= t["mask_cpu_ms_p90"]
+
+
+def test_all_allowed_steps_are_counted_without_a_gpu_sample(compiled):
+    m = masker(compiled, "person")
+
+    class AllAllowed:
+        def fill_next_token_bitmask(self, bitmask):
+            return False
+
+    m.matcher = AllAllowed()
+    m(torch.zeros(1, V), [])
+    t = m.timing()
+    assert t["mask_steps"] == 1 and t["mask_steps_all_allowed"] == 1
+    assert t["mask_gpu_ms"] == [] and t["mask_gpu_ms_median"] is None and t["mask_gpu_ms_total"] == 0
+
+
+def test_timing_is_per_request(compiled):
+    a = masker(compiled, "person")
+    a(torch.zeros(1, V), [])
+    b = masker(compiled, "person")
+    assert b.timing()["mask_steps"] == 0 and a.timing()["mask_steps"] == 1
+
+
+def test_dead_end_and_rejected_calls_are_still_timed(compiled):
+    m = masker(compiled, "person")
+    m(torch.zeros(1, V), [])
+    with pytest.raises(RejectedToken):
+        m(torch.zeros(1, V), [TOK["x"]])
+    assert m.timing()["mask_steps"] == 2
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+def test_cuda_events_give_gpu_time(compiled):
+    ids = tokenize(compact(VALID["person"]))
+    m = XGrammarMasker(compiled["person"].grammar, vocab_size=V, device="cuda")
+    for step in range(len(ids) + 1):
+        logits = torch.zeros(1, V, device="cuda")
+        m(logits, ids[:step])
+        assert torch.isfinite(logits[0, ids[step]] if step < len(ids) else logits[0, EOS])
+    t = m.timing()
+    assert len(t["mask_gpu_ms"]) == t["mask_steps"] - t["mask_steps_all_allowed"] > 0
+    assert all(x >= 0 for x in t["mask_gpu_ms"]) and t["mask_gpu_ms_total"] > 0
+
+
 @pytest.mark.parametrize("overlap", [False, True])
 def test_grammar_config_records_settings(overlap):
     cfg = grammar_config(overlap=overlap)
     assert cfg["engine"] == "xgrammar" and cfg["xgrammar_version"] == version("xgrammar")
     assert cfg["any_whitespace"] is False and cfg["separators"] == [",", ":"]
     assert cfg["strict_mode"] is True and cfg["any_order"] is False and cfg["overlap"] is overlap
+    assert cfg["mask_timing"] is True
     assert set(GRAMMAR_SETTINGS) <= set(cfg)
