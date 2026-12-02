@@ -54,8 +54,17 @@ class DecodeResult:
 
     @property
     def tokens_per_s(self) -> float:
-        """Generated tokens / end-to-end wall time of the request (the headline metric)."""
+        """Generated tokens / end-to-end wall time, prefill included (secondary metric)."""
         return self.new_tokens / (self.total_ms / 1e3) if self.total_ms > 0 else 0.0
+
+    @property
+    def decode_tokens_per_s(self) -> float:
+        """Generated tokens / decode-phase wall time, prefill excluded (headline metric, DECISIONS 45).
+
+        Prefill is the same prompt in both arms and the mask acts only while decoding, so this compares
+        per-token cost without the arms' different output lengths changing how much prefill is diluted.
+        """
+        return self.new_tokens / (self.decode_ms / 1e3) if self.decode_ms > 0 else 0.0
 
 
 @torch.inference_mode()

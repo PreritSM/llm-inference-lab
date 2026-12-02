@@ -39,6 +39,7 @@ def test_stops_at_eos_and_feeds_back_tokens_with_the_cache():
     assert lm.calls == [([[1, 2, 3]], None), ([[4]], "kv1"), ([[5]], "kv2")]
     assert r.prompt_tokens == 3 and r.new_tokens == 3
     assert r.total_ms >= r.prefill_ms >= 0
+    assert r.decode_ms > 0 and r.decode_tokens_per_s == pytest.approx(3 / (r.decode_ms / 1e3))
 
 
 def test_length_stop_skips_the_wasted_forward():

@@ -3,7 +3,7 @@
     python scripts/bench_overhead.py --arm unconstrained             # baseline, all 200 prompts
     python scripts/bench_overhead.py --arm xgrammar                  # phase 1: XGrammar masks, no overlap
     python scripts/bench_overhead.py --arm xgrammar --overlap        # phase 2 only (DECISIONS 44)
-    python scripts/bench_overhead.py --arm xgrammar --limit 5        # smoke test
+    python scripts/bench_overhead.py --arm xgrammar --per-schema 1   # smoke test: 1 prompt per schema
 
 Arms (DECISIONS 42–44), all on the same hand-written greedy loop:
     unconstrained                  "unconstrained greedy" (the baseline)
@@ -58,13 +58,21 @@ def summarize_file(path: Path, run_config: dict) -> None:
     n = len(recs)
     strict = Counter(r["metrics"]["outcome"] for r in recs)
     lenient = Counter(r["metrics"]["outcome_lenient"] for r in recs)
-    tps = [r["metrics"]["tokens_per_s"] for r in recs]
-    p90 = statistics.quantiles(tps, n=10, method="inclusive")[-1] if n > 1 else tps[0]
+
+    def med_p90(xs):
+        p90 = statistics.quantiles(xs, n=10, method="inclusive")[-1] if len(xs) > 1 else xs[0]
+        return statistics.median(xs), p90
+
+    # Decode tokens/s is recomputed from raw fields, so records written before it existed still count.
+    metrics = [r["metrics"] for r in recs]
+    dec = [m["new_tokens"] / (m["decode_ms"] / 1e3) for m in metrics if m["decode_ms"] > 0]
+    e2e = [m["tokens_per_s"] for m in metrics]
     print(f"\n== {run_config['arm_name']} (baseline: {run_config['baseline_name']}) on {n} prompts ==")
     print(f"schema-valid (strict):  {strict['valid']}/{n} = {strict['valid'] / n:.1%}   {dict(strict)}")
     print(f"schema-valid (lenient): {lenient['valid']}/{n} = {lenient['valid'] / n:.1%}")
     print(f"truncated at max_new_tokens: {strict['truncated']}")
-    print(f"tokens/s: median {statistics.median(tps):.1f}, p90 {p90:.1f}")
+    print("decode tokens/s (headline, prefill excluded): median {:.1f}, p90 {:.1f}".format(*med_p90(dec)))
+    print("end-to-end tokens/s (prefill included):       median {:.1f}, p90 {:.1f}".format(*med_p90(e2e)))
 
 
 def main() -> int:
@@ -77,7 +85,9 @@ def main() -> int:
     ap.add_argument("--dtype", choices=["auto", "float16", "bfloat16"], default="auto")
     ap.add_argument("--max-new-tokens", type=int, default=512)
     ap.add_argument("--testset", type=Path, default=DEFAULT_PATH)
-    ap.add_argument("--limit", type=int, default=None, help="only the first N prompts")
+    ap.add_argument("--limit", type=int, default=None, help="only the first N prompts (all from one schema)")
+    ap.add_argument("--per-schema", type=int, default=None,
+                    help="only the first N prompts of every schema (smoke tests that cover all schemas)")
     ap.add_argument("--warmup", type=int, default=3, help="untimed warmup requests")
     ap.add_argument("--expect-gpu", default=None, help="fail fast unless the GPU name contains this")
     ap.add_argument("--seed", type=int, default=0)
@@ -91,7 +101,16 @@ def main() -> int:
         raise RuntimeError("needs a CUDA GPU")
     set_seed(args.seed)
 
-    rows = load_testset(args.testset)[: args.limit]
+    rows = load_testset(args.testset)
+    if args.per_schema is not None:
+        taken = Counter()
+        kept = []
+        for row in rows:
+            if taken[row["schema_name"]] < args.per_schema:
+                taken[row["schema_name"]] += 1
+                kept.append(row)
+        rows = kept
+    rows = rows[: args.limit]
     revision = args.revision or HfApi().model_info(args.model).sha
     dtype = pick_dtype(args.dtype)
     tok = AutoTokenizer.from_pretrained(args.model, revision=revision)
@@ -190,11 +209,12 @@ def main() -> int:
                     "decode_ms": res.decode_ms,
                     "total_ms": res.total_ms,
                     "tokens_per_s": res.tokens_per_s,
+                    "decode_tokens_per_s": res.decode_tokens_per_s,
                 },
                 output_text=text,
             )
             print(f"[{i + 1}/{len(rows)}] {row['id']:<18} {strict.outcome.value:<14} "
-                  f"{res.new_tokens:>4} tok  {res.tokens_per_s:6.1f} tok/s", flush=True)
+                  f"{res.new_tokens:>4} tok  {res.decode_tokens_per_s:6.1f} decode tok/s", flush=True)
 
     summarize_file(out_path, run_config)
     return 0
