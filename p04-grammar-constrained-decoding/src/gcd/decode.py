@@ -1,9 +1,19 @@
 """Hand-written greedy decode loop with a KV cache, batch 1, and a logit-mask hook.
 
-Both arms run this exact loop. With `mask_fn=None` it is the "unconstrained greedy" baseline; the
-constrained arm passes a `mask_fn` that returns a boolean vocab mask (True = allowed) built from the
-parser state. Per step the hot path is: [mask] → argmax → one `.item()` (needed anyway for the EOS
-check and the CPU-side grammar) → one forward pass on the new token.
+Both arms run this exact loop. With `logits_fn=None` it is the "unconstrained greedy" baseline; the
+constrained arm passes a `logits_fn` that masks disallowed tokens to -inf *in place* (for XGrammar: one
+bitmask kernel, see `gcd.xgr_mask`), so the loop adds no conversion work of its own. Per step the hot
+path is: [logits_fn] → argmax → one `.item()` (needed anyway for the EOS check and the CPU-side
+grammar) → one forward pass on the new token.
+
+Overlap is a compared condition (DECISIONS 44). CUDA runs the forward pass asynchronously, so the
+CPU grammar work can run while the GPU is still busy with it:
+- `overlap=False` (default): synchronize before `logits_fn`, so each step is strictly
+  forward → grammar (CPU) → mask (GPU) → argmax. Its overhead is the upper bound. The baseline waits for
+  the same forward at its `.item()` anyway, so the barrier itself costs ~nothing.
+- `overlap=True`: no barrier. The grammar work runs while the forward executes, and the mask kernel is
+  queued behind the forward on the same stream, so results are identical. This is what production
+  engines do.
 
 transformers 5.x renamed `past_key_values` to `cache` (in the forward kwarg and the output field), so
 this file uses `cache`; it is the same per-layer KV cache.
@@ -21,12 +31,12 @@ from common.bench import now_ms
 
 FinishReason = Literal["eos", "length", "no_valid_token"]
 
-# mask_fn(generated_ids_so_far) -> bool tensor [vocab] on the logits' device, True = allowed.
-MaskFn = Callable[[Sequence[int]], torch.Tensor]
+# logits_fn(logits [1, vocab], generated_ids_so_far) -> None. Sets disallowed logits to -inf in place.
+LogitsFn = Callable[[torch.Tensor, Sequence[int]], None]
 
 
 class NoValidToken(Exception):  # noqa: N818  (it is a stop signal, not an error)
-    """Raised by a mask_fn when the grammar allows no token; decoding stops and the output is invalid."""
+    """Raised by a logits_fn when the grammar allows no token; decoding stops and the output is invalid."""
 
 
 @dataclass(frozen=True)
@@ -55,7 +65,8 @@ def greedy_decode(
     *,
     max_new_tokens: int,
     eos_token_ids: Iterable[int],
-    mask_fn: MaskFn | None = None,
+    logits_fn: LogitsFn | None = None,
+    overlap: bool = False,
 ) -> DecodeResult:
     """Greedy-decode one request. `input_ids` is [1, prompt_len] on the model's device."""
     if input_ids.dim() != 2 or input_ids.shape[0] != 1:
@@ -72,13 +83,14 @@ def greedy_decode(
     t_prefill = now_ms()
 
     while True:
-        if mask_fn is not None:
+        if logits_fn is not None:
+            if not overlap and logits.is_cuda:
+                torch.cuda.synchronize(logits.device)  # no overlap: grammar work starts after the forward
             try:
-                allowed = mask_fn(generated)
+                logits_fn(logits, generated)  # in place; `logits` is a view nothing else reads
             except NoValidToken:
                 finish = "no_valid_token"
                 break
-            logits = logits.masked_fill(~allowed, float("-inf"))
         next_id = logits.argmax(dim=-1, keepdim=True)  # [1, 1]
         tok = next_id.item()
         generated.append(tok)

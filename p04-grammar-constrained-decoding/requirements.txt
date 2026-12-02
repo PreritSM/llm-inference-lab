@@ -8,4 +8,5 @@ safetensors==0.8.0
 numpy==2.5.5
 pydantic==2.14.4
 jsonschema==4.26.0
+xgrammar==0.2.9  # latest on PyPI 2026-12-01 (released 2026-11-09); needs torch + triton
 pytest==9.2.0

@@ -48,29 +48,28 @@ def test_length_stop_skips_the_wasted_forward():
     assert len(lm.calls) == 3  # prefill + 2 decode steps, not 4
 
 
-def test_mask_fn_sees_the_prefix_and_its_mask_is_applied():
+@pytest.mark.parametrize("overlap", [False, True])  # on CPU there is no barrier either way
+def test_logits_fn_sees_the_prefix_and_masks_in_place(overlap):
     seen = []
 
-    def mask_fn(generated):
+    def logits_fn(logits, generated):
         seen.append(list(generated))
-        allowed = torch.ones(VOCAB, dtype=torch.bool)
         if len(generated) == 1:
-            allowed[5] = False  # forbid the model's argmax at step 2
-        return allowed
+            logits[0, 5] = float("-inf")  # forbid the model's argmax at step 2
 
     r = greedy_decode(ScriptedLM([4, 5, EOS]), prompt(), max_new_tokens=10, eos_token_ids=[EOS],
-                      mask_fn=mask_fn)
+                      logits_fn=logits_fn, overlap=overlap)
     assert r.token_ids[:2] == [4, 0]
     assert seen[:2] == [[], [4]]
 
 
 def test_no_valid_token_stops_decoding():
-    def mask_fn(generated):
+    def logits_fn(logits, generated):
         if generated:
             raise NoValidToken
-        return torch.ones(VOCAB, dtype=torch.bool)
 
-    r = greedy_decode(ScriptedLM([4, 5]), prompt(), max_new_tokens=10, eos_token_ids=[EOS], mask_fn=mask_fn)
+    r = greedy_decode(ScriptedLM([4, 5]), prompt(), max_new_tokens=10, eos_token_ids=[EOS],
+                      logits_fn=logits_fn)
     assert r.token_ids == [4] and r.finish_reason == "no_valid_token"
 
 
