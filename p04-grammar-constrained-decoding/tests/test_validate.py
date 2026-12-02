@@ -4,6 +4,7 @@ import jsonschema
 import pytest
 from gcd.models import MODELS, schema_for
 from gcd.validate import Outcome, strip_fence, validate_output
+from pydantic import ValidationError
 
 # One hand-written valid instance per test model, compact and in schema property order.
 VALID = {
@@ -32,6 +33,19 @@ VALID = {
 
 def compact(obj) -> str:
     return json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+
+
+def deep(name: str, levels: int) -> dict:
+    """A chain `levels` nodes deep of the recursive test model `name`."""
+    if name == "org_chart":
+        node = {"name": "n", "role": "r", "headcount": 1, "reports": []}
+        for _ in range(levels - 1):
+            node = {"name": "n", "role": "r", "headcount": 1, "reports": [node]}
+    else:
+        node = {"author": "a", "text": "t", "upvotes": 0, "edited": False, "reply": None}
+        for _ in range(levels - 1):
+            node = {"author": "a", "text": "t", "upvotes": 0, "edited": False, "reply": node}
+    return node
 
 
 def test_every_model_has_a_valid_example():
@@ -76,12 +90,36 @@ def test_invalid_json(text):
         ("customer", {**VALID["customer"], "billing": {"street": "x"}}),  # anyOf [$ref, null]
         ("org_chart", {**VALID["org_chart"], "reports": [{"name": "Lee"}]}),  # recursive $ref
         ("movie_review", {**VALID["movie_review"], "genres": ["western"]}),  # list[Enum]
+        ("product", {**VALID["product"], "tags": ["t"] * 9}),  # maxItems (DECISIONS 47)
+        ("org_chart", deep("org_chart", 4)),  # depth cap: 4 levels > 3
+        ("comment_thread", deep("comment_thread", 4)),  # depth cap: 4 levels > 3
     ],
 )
 def test_schema_errors(name, obj):
     v = validate_output(compact(obj), name, truncated=False)
     assert v.outcome is Outcome.SCHEMA_ERROR, v
     assert v.error
+
+
+@pytest.mark.parametrize("name", ["org_chart", "comment_thread"])
+def test_depth_cap_allows_exactly_max_depth(name):
+    assert validate_output(compact(deep(name, 3)), name, truncated=False).valid
+    with pytest.raises(ValidationError):  # Pydantic enforces the cap too, not only jsonschema
+        MODELS[name].model_validate(deep(name, 4))
+
+
+def test_list_bounds_allow_exactly_max_items():
+    assert validate_output(compact({**VALID["product"], "tags": ["t"] * 8}), "product", truncated=False).valid
+    with pytest.raises(ValidationError):
+        MODELS["product"].model_validate({**VALID["product"], "tags": ["t"] * 9})
+
+
+def test_unrolled_schema_has_one_def_per_level():
+    defs = schema_for("comment_thread")["$defs"]
+    assert list(defs) == ["Comment", "Comment_2", "Comment_3"]
+    assert defs["Comment_3"]["properties"]["reply"] == {"type": "null", "default": None}
+    leaf = schema_for("org_chart")["$defs"]["OrgNode_3"]["properties"]["reports"]
+    assert leaf["maxItems"] == 0 and "items" not in leaf
 
 
 def test_max_length_counts_code_points_not_bytes():

@@ -11,7 +11,8 @@ from gcd.grammar import (
     UnsupportedSchema,
     compile_schema,
 )
-from gcd.models import MODELS, schema_for
+from gcd.models import MODELS
+from gcd.models import unbounded_schema as schema_for  # frozen compiler predates DECISIONS 47
 
 
 @pytest.mark.parametrize("name", list(MODELS))

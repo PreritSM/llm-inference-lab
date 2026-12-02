@@ -97,6 +97,39 @@ def test_max_length_is_enforced(compiled):
     assert allowed(logits) and all(t.startswith('"') for t in allowed(logits))
 
 
+def allowed_after(compiled, name: str, prefix: str) -> set[str]:
+    """Feed `prefix` through a fresh masker (each token must be allowed) and return what may follow."""
+    ids = tokenize(prefix)
+    m = masker(compiled, name)
+    for step in range(len(ids) + 1):
+        logits = torch.zeros(1, V)
+        m(logits, ids[:step])
+        if step < len(ids):
+            assert torch.isfinite(logits[0, ids[step]]), f"{prefix[:40]}…: {VOCAB[ids[step]]!r} masked"
+    return allowed(logits)
+
+
+def test_max_items_is_enforced(compiled):
+    # DECISIONS 47: Product.tags has maxItems 8. After 7 tags "," may follow; after 8 only the list closes.
+    head = '{"sku":"a","title":"b","price":1,"currency":"USD","in_stock":true,"tags":['
+    assert "," in allowed_after(compiled, "product", head + ",".join(['"t"'] * 7))
+    assert allowed_after(compiled, "product", head + ",".join(['"t"'] * 8)) <= {"]", "]}"}
+
+
+def test_optional_child_depth_cap(compiled):
+    # Comment has MAX_DEPTH 3: at level 2 a reply may open; at level 3 it can only be null.
+    node = '{"author":"a","text":"b","upvotes":1,"edited":false,"reply":'
+    assert "{" in allowed_after(compiled, "comment_thread", node * 2)
+    assert allowed_after(compiled, "comment_thread", node * 3) <= {"n", "null"}
+
+
+def test_list_child_depth_cap(compiled):
+    # OrgNode has MAX_DEPTH 3: level-3 nodes can only have "reports":[].
+    node = '{"name":"a","role":"b","headcount":1,"reports":['
+    assert "{" in allowed_after(compiled, "org_chart", node * 2)
+    assert allowed_after(compiled, "org_chart", node * 3) <= {"]", "]}"}
+
+
 class RandomLM(torch.nn.Module):
     """Random logits, biased toward closing tokens so most walks end before max_new_tokens."""
 

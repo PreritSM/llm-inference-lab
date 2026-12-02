@@ -19,7 +19,7 @@ from functools import cache
 import jsonschema
 from pydantic import BaseModel, ValidationError
 
-from gcd.models import MODELS
+from gcd.models import MODELS, schema_for
 
 _FENCE = re.compile(r"\A```[A-Za-z]*\n?(.*?)\n?```\Z", re.DOTALL)
 
@@ -44,7 +44,7 @@ class Validation:
 
 @cache
 def _validator(name: str) -> jsonschema.protocols.Validator:
-    schema = MODELS[name].model_json_schema()
+    schema = schema_for(name)  # the unrolled, depth-capped schema the grammar enforces
     cls = jsonschema.validators.validator_for(schema, default=jsonschema.Draft202012Validator)
     cls.check_schema(schema)
     return cls(schema)

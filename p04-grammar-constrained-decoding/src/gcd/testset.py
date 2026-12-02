@@ -15,7 +15,7 @@ from pathlib import Path
 
 from gcd.models import MODELS, schema_for
 
-TESTSET_VERSION = 1
+TESTSET_VERSION = 2  # 2: schemas with maxItems and unrolled depth caps (DECISIONS 47)
 DEFAULT_SEED = 0
 PROMPTS_PER_SCHEMA = 20
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "data" / "testset.jsonl"
